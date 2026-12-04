@@ -35,3 +35,11 @@ DEFAULT_SENSOR_ID = "CGM-001"
 FIRESTORE_DATABASE = "patient-simulator-db"
 CGM_CACHE_COLLECTION = "cgm_cache"
 CGM_CACHE_DOCUMENT_ID = "latest"
+
+# Pub/Sub (module 5)
+PROJECT_ID = "woven-voyage-513611-m8"
+GLUCOSE_READINGS_TOPIC = "glucose-readings"
+PATIENT_ID = "demo-patient"
+
+# Boucle de polling (module 5)
+POLLING_ENABLED = true

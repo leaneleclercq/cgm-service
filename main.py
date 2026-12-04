@@ -4,6 +4,7 @@ Service FastAPI pour lire les donnees de glycemie depuis un Patient Simulator.
 """
 
 import asyncio
+import json
 import logging
 import sys
 from contextlib import asynccontextmanager
@@ -15,7 +16,7 @@ import httpx
 from dynaconf import Dynaconf
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
-from google.cloud import firestore
+from google.cloud import firestore, pubsub_v1
 from pydantic import BaseModel, Field, field_validator
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
@@ -138,6 +139,34 @@ def get_glucose_cache() -> Optional[GlucoseReading]:
     )
 
 # ============================================================================
+# PUB/SUB PUBLISHER (module 5)
+# ============================================================================
+
+publisher = pubsub_v1.PublisherClient()
+GLUCOSE_READINGS_TOPIC = f"projects/{settings.PROJECT_ID}/topics/{settings.GLUCOSE_READINGS_TOPIC}"
+
+
+async def publish_glucose_reading(reading: dict) -> str:
+    """Publie une mesure de glycémie sur le sujet glucose-readings.
+
+    Returns:
+        ID du message attribué par Pub/Sub
+    """
+    message_data = json.dumps(reading).encode("utf-8")
+
+    future = publisher.publish(GLUCOSE_READINGS_TOPIC, message_data)
+    # future.result() attend la confirmation de Pub/Sub : on l'attend dans un thread
+    # pour ne pas bloquer la boucle d'événements de FastAPI
+    message_id = await asyncio.to_thread(future.result, timeout=30)
+
+    logger.info(
+        "Glucose publié: patient=%s, glucose=%.1f, message_id=%s",
+        reading.get("patient_id"), reading.get("glucose_level"), message_id
+    )
+
+    return message_id
+
+# ============================================================================
 # CLIENT PATIENT SIMULATOR
 # ============================================================================
 
@@ -241,18 +270,38 @@ patient_client = PatientSimulatorClient()
 limiter = Limiter(key_func=get_remote_address)
 
 
+async def read_and_publish() -> dict:
+    """Fait une lecture du capteur : lit le patient, écrit le cache, publie la mesure.
+
+    Appelée par la boucle de polling, en local, et par POST /poll, que Cloud Scheduler
+    appelle toutes les 5 minutes sur Cloud Run. Rend la mesure publiée et l'ID du message.
+    """
+    # 1. Lire la glycémie du patient
+    reading = await patient_client.read_glucose()
+
+    # 2. Sauvegarder dans Firestore (module 2)
+    save_glucose_cache(reading)
+
+    # 3. Module 5 : publier la mesure sur Pub/Sub
+    measure = {
+        "patient_id": settings.PATIENT_ID,
+        "glucose_level": reading.value,
+        "sensor_id": reading.sensor_id,
+        "source": "cgm",
+        "timestamp": reading.timestamp.isoformat(),
+    }
+    message_id = await publish_glucose_reading(measure)
+    return {**measure, "message_id": message_id}
+
+
 async def polling_loop():
-    """Boucle de polling automatique - lit la glycemie toutes les 5 minutes."""
+    """Boucle de polling automatique - lit la glycemie toutes les 5 minutes (en local)."""
     logger.info("Démarrage de la boucle de polling automatique")
 
     while True:
         try:
-            reading = await patient_client.read_glucose()
-            save_glucose_cache(reading)  # Écriture Firestore au lieu de variable globale
-            logger.info(
-                "Polling automatique: glycemie %s mg/dL",
-                reading.value,
-            )
+            measure = await read_and_publish()
+            logger.info("Polling automatique: glycemie %s mg/dL", measure["glucose_level"])
         except Exception as e:
             logger.error("Erreur dans la boucle de polling: %s", e)
 
@@ -264,11 +313,14 @@ async def lifespan(app: FastAPI):
     """Gestion du cycle de vie de l'application."""
     # Startup
     logger.info("Démarrage du CGM Service")
-    asyncio.create_task(polling_loop())
+    if settings.POLLING_ENABLED:
+        asyncio.create_task(polling_loop())
+    else:
+        # Sur Cloud Run, la boucle s'arreterait avec l'instance : Cloud Scheduler appelle POST /poll
+        logger.info("Boucle de polling désactivée - lectures déclenchées par POST /poll")
     yield
     # Shutdown (si nécessaire)
     logger.info("Arrêt du CGM Service")
-
 
 app = FastAPI(
     title=settings.SERVICE_NAME,
@@ -352,3 +404,29 @@ async def global_exception_handler(
         status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
         content={"detail": "Erreur interne du service"},
     )
+
+
+# ============================================================================
+# LECTURE DÉCLENCHÉE (module 5) : POST /poll, appelé par Cloud Scheduler
+# ============================================================================
+
+
+@app.post("/poll")
+async def poll() -> dict:
+    """Fait une lecture : lit le patient, écrit le cache, publie la mesure.
+
+    Sur Cloud Run, Cloud Scheduler l'appelle toutes les 5 minutes (job cgm-poll),
+    à la place de la boucle de polling, désactivée par CGM_POLLING_ENABLED=false.
+    """
+    try:
+        measure = await read_and_publish()
+    except Exception as e:
+        # Aucune mesure publiée : le planificateur rappellera au créneau suivant
+        logger.error("Lecture déclenchée en échec: %s", e)
+        raise HTTPException(
+            status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+            detail="Lecture impossible, aucune mesure publiée",
+        )
+
+    logger.info("Lecture déclenchée: glycemie %s mg/dL", measure["glucose_level"])
+    return measure
